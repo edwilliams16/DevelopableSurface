@@ -22,6 +22,10 @@ curves, normally periodic B-splines. The curves' planes need not be parallel.
 | AngularTolerance | Allowed change of the surface normal along a ruling |
 | MaxSamples | Upper limit for the number of rulings interpolated |
 | Samples, EdgeDeviation, Twist | Results achieved (read-only) |
+| AngleAnomaly | Gaussian curvature integrated over the surface, in degrees (read-only). Zero if exactly developable, otherwise negative |
+
+AngleAnomaly leaves out rulings where one end is practically standing still (below
+0.1% of the average speed), as the surface normal is not defined at that end.
 
 The flat pattern has two properties: Source (the surface) and Seam, the position
 of the cut around the surface from 0 to 1. The cut starts along the Y axis with

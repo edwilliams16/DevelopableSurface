@@ -28,7 +28,7 @@ which become the two edges of a degree 3 x 1 surface.
 __Name__ = "DevelopableSurface_FP"
 __Comment__ = "Parametric developable ruled surface between two closed planar convex curves."
 __Author__ = "Ed Williams"
-__Version__ = "0.2.0"
+__Version__ = "0.3.0"
 __Date__ = "2026-12-12"
 __License__ = "LGPL-2.1-or-later"
 __Requires__ = "FreeCAD >= 1.1"
@@ -186,13 +186,14 @@ def interpolate(points, params):
     return curve
 
 
-def errors(curves, lengths, u, ends):
-    """Return the distance of the curves at u from the given curves, and the
-    angle (radians) between the surface normals at the two ends of the ruling."""
+def errors(curves, lengths, u, ends=None):
+    """Return the distance of the curves at u from the exact ruling ends, if
+    given, and the angle (radians) between the surface normals at the two ends
+    of the ruling."""
     points, derivs = zip(*([np.array(v) for v in c.getD1(float(u))] for c in curves))
     ruling = points[1] - points[0]
     deviation, normals = 0.0, []
-    for p, d, end, length in zip(points, derivs, ends, lengths):
+    for p, d, end, length in zip(points, derivs, points if ends is None else ends, lengths):
         gap = p - end
         speed = np.linalg.norm(d)
         # At the apex of a flat piece one end stands still and has no normal
@@ -226,7 +227,10 @@ def developable_face(edge1, edge2, tolerance, angle_tolerance, max_samples):
         deviation = twist = 0.0
         split = []
         for a, b in zip(params, params[1:]):
+            # Off the interpolated points there is no exact ruling at hand, but
+            # the twist can be checked there: it peaks near the ends.
             found = [errors(curves, lengths, u, ends(u)) for u in (a, (a + b) / 2)]
+            found += [errors(curves, lengths, a + (b - a) * f) for f in (0.05, 0.25, 0.75, 0.95)]
             dev, ang = (max(e) for e in zip(*found))
             deviation, twist = max(deviation, dev), max(twist, ang)
             if (dev > tolerance or ang > angle_tolerance) and b - a > MIN_INTERVAL:
@@ -244,6 +248,36 @@ def developable_face(edge1, edge2, tolerance, angle_tolerance, max_samples):
         True, False, c1.Degree, 1,
     )
     return surface.toShape(), len(params) - 1, deviation, twist
+
+
+def angle_anomaly(surface):
+    """Return the integral of the Gaussian curvature over a ruled surface, in
+    radians. It is zero if the surface is developable, otherwise negative.
+
+    With r(u) the ruling vector and n0, n1 the unit normals at its two ends,
+    integrating K dA along the ruling gives exactly
+
+        -(r' x r).(n1 - n0) / |r|^2 du
+
+    and Gauss-Legendre quadrature between the knots does the rest.
+    """
+    curves = [surface.vIso(v) for v in (0.0, 1.0)]
+    slow = [1e-3 * c.length() for c in curves]
+    nodes, weights = np.polynomial.legendre.leggauss(5)
+    knots = surface.getUKnots()
+    total = 0.0
+    for a, b in zip(knots, knots[1:]):
+        for x, weight in zip(nodes, weights):
+            (p1, d1), (p2, d2) = (
+                [np.array(v) for v in c.getD1(float((a + b + (b - a) * x) / 2))] for c in curves
+            )
+            # At the apex of a flat piece one end stands still and has no normal
+            if np.linalg.norm(d1) < slow[0] or np.linalg.norm(d2) < slow[1]:
+                continue
+            r = p2 - p1
+            change = unit(np.cross(d2, r)) - unit(np.cross(d1, r))
+            total -= weight * (b - a) / 2 * (np.cross(d2 - d1, r) @ change) / (r @ r)
+    return total
 
 
 def unroll(surface, seam):
@@ -364,7 +398,20 @@ class DevelopableSurface_FP:
                        "Largest distance found between the surface edges and the curves (mm)", 1 | 8)
         fp.addProperty("App::PropertyFloat", "Twist", "Result",
                        "Largest change found of the surface normal along a ruling (degrees)", 1 | 8)
+        self.addAngleAnomaly(fp)
         fp.Proxy = self
+
+    def addAngleAnomaly(self, fp):
+        fp.addProperty("App::PropertyFloat", "AngleAnomaly", "Result",
+                       "Gaussian curvature integrated over the surface (degrees), "
+                       "zero if exactly developable", 1 | 8)
+
+    def onDocumentRestored(self, fp):
+        # Objects saved by version 0.2.0 or earlier
+        if "AngleAnomaly" not in fp.PropertiesList:
+            self.addAngleAnomaly(fp)
+            if not fp.Shape.isNull():
+                fp.AngleAnomaly = degrees(angle_anomaly(fp.Shape.Face1.Surface))
 
     def execute(self, fp):
         tolerance, angle = fp.Tolerance.Value, fp.AngularTolerance.Value
@@ -373,6 +420,7 @@ class DevelopableSurface_FP:
             tolerance, angle * pi / 180, fp.MaxSamples,
         )
         fp.Twist = degrees(twist)
+        fp.AngleAnomaly = degrees(angle_anomaly(face.Surface))
         fp.Shape = face
         if fp.EdgeDeviation > tolerance or fp.Twist > angle:
             App.Console.PrintWarning(

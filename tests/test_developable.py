@@ -139,7 +139,7 @@ for name, (e1, e2) in cases.items():
         continue
     face = fp.Shape
     info = (f"n={fp.Samples} dev={fp.EdgeDeviation:.2g} twist={fp.Twist:.2g} "
-            f"K*L^2={gauss(face):.2g} {time.time() - t:.1f}s")
+            f"K*L^2={gauss(face):.2g} anomaly={fp.AngleAnomaly:.2g} {time.time() - t:.1f}s")
     # The true curves must lie on the surface
     gap = max(Part.Vertex(p).distToShape(face)[0] for e in (e1, e2) for p in e.discretize(40))
     # The surface lies on the convex hull: tangent planes have everything on one side
@@ -152,7 +152,7 @@ for name, (e1, e2) in cases.items():
         h = [(q - p).dot(n) for q in pts]
         worst = max(worst, min(max(h), -min(h)))
     ok = (face.isValid() and fp.EdgeDeviation <= 0.001 and fp.Twist <= 0.05
-          and gap < 0.002 and worst < 0.02 and len(face.Faces) == 1)
+          and -1e-4 < fp.AngleAnomaly < 1e-9 and gap < 0.002 and worst < 0.02 and len(face.Faces) == 1)
     check(name, ok, info + f" gap={gap:.2g} hull={worst:.2g}")
 
     # The flat pattern has the same area, edge lengths and inner distances
@@ -204,6 +204,25 @@ doc.recompute()
 fp.touch()
 doc.recompute()
 check("pattern keeps its placement", flat.Placement.Base.x == 100 and flat.Shape.BoundBox.XMax > 100)
+
+# Known answer: a hyperboloid, from equal circles with one turned by alpha.
+# For a surface of revolution the integral of K is -2 pi times the change of dr/ds.
+for alpha in (0.01, 0.5, 1.5):
+    R, h, n = 20.0, 15.0, 200
+    params = [k / n for k in range(n + 1)]
+    rings = [
+        D.interpolate(np.array([[R * cos(2 * pi * u + a), R * sin(2 * pi * u + a), z] for u in params[:-1]]), params)
+        for a, z in ((0, -h), (alpha, h))
+    ]
+    surf = Part.BSplineSurface()
+    surf.buildFromPolesMultsKnots(
+        [list(p) for p in zip(*(c.getPoles() for c in rings))],
+        rings[0].getMultiplicities(), [2, 2], rings[0].getKnots(), [0.0, 1.0], True, False, 3, 1,
+    )
+    slope = R * sin(alpha / 2) ** 2 / h
+    exact = -4 * pi * slope / (1 + slope**2) ** 0.5
+    got = D.angle_anomaly(surf)
+    check(f"anomaly of hyperboloid {alpha}", abs(got / exact - 1) < 1e-5, f"{got:.8f} {exact:.8f}")
 
 # Invalid input must give an error, not a surface
 dent = [V((20 + 8 * cos(3 * t)) * cos(t), (20 + 8 * cos(3 * t)) * sin(t), 0) for t in [2 * pi * k / 24 for k in range(24)]]
