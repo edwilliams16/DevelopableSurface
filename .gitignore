@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+
+# Emacs
+*~
+\#*#
+.#*
+
+# FreeCAD backups
+*.FCBak
+*.FCStd1
