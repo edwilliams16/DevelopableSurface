@@ -28,8 +28,8 @@ which become the two edges of a degree 3 x 1 surface.
 __Name__ = "DevelopableSurface_FP"
 __Comment__ = "Parametric developable ruled surface between two closed planar convex curves."
 __Author__ = "Ed Williams"
-__Version__ = "0.3.0"
-__Date__ = "2026-12-12"
+__Version__ = "0.4.0"
+__Date__ = "2026-12-14"
 __License__ = "LGPL-2.1-or-later"
 __Requires__ = "FreeCAD >= 1.1"
 __Help__ = "Select two closed edges or sketches, or a surface to unroll, then run the macro."
@@ -160,7 +160,7 @@ class Rulings:
         """Return the ends of the ruling at u in [0, 1]."""
         total = self.start + 2 * u
         i = np.searchsorted(self.sum, total)
-        lo, hi = self.s[i - 1] - 2 / GRID, self.s[i] + 2 / GRID
+        lo, hi = float(self.s[i - 1]) - 2 / GRID, float(self.s[i]) + 2 / GRID
         # The grid does not place rulings well on flat pieces: widen if needed
         limit = hi - lo + 0.5
         while self.mismatch(lo, total) > 0 and hi - lo < limit:
@@ -200,7 +200,7 @@ def errors(curves, lengths, u, ends=None):
         if speed > 1e-3 * length:
             gap = gap - d * (gap @ d) / speed**2  # slip along the curve is harmless
             normals.append(np.cross(d, ruling))
-        deviation = max(deviation, np.linalg.norm(gap))
+        deviation = max(deviation, float(np.linalg.norm(gap)))
     if len(normals) < 2:
         return deviation, 0.0
     n1, n2 = normals
@@ -343,13 +343,13 @@ def outline_edge(points):
     for p in points[1:-1]:
         if min(np.linalg.norm(p - kept[-1]), np.linalg.norm(p - points[-1])) > spacing:
             kept.append(p)
-    kept = np.array([*kept, points[-1]])
-    at = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(kept, axis=0), axis=1))))
-    spline = make_interp_spline(at, kept, k=3)
+    through = np.array([*kept, points[-1]])
+    at = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(through, axis=0), axis=1))))
+    spline = make_interp_spline(at, through, k=3)
     knots, mults = np.unique(spline.t, return_counts=True)
     curve = Part.BSplineCurve()
     curve.buildFromPolesMultsKnots(
-        [App.Vector(*p) for p in spline.c], mults.tolist(), knots.tolist(), False, 3
+        [App.Vector(*p) for p in spline.c.reshape(-1, 3)], mults.tolist(), knots.tolist(), False, 3
     )
     return curve.toShape()
 
@@ -362,20 +362,38 @@ def unrolled_face(surface, seam):
     return Part.Face(Part.Plane(App.Vector(), App.Vector(0, 0, 1)), wire)
 
 
+def container_placement(obj):
+    """Return the global placement of the container that holds obj."""
+    paths = set(obj.Parents)
+    if not paths:
+        return App.Placement()
+    if len(paths) > 1:
+        raise ValueError(f"{obj.Label} appears in more than one place: its position is ambiguous")
+    root, path = paths.pop()
+    own = App.GeoFeature.getGlobalPlacementOf(obj, root, path)  # type: ignore[attr-defined]  # new in 1.1
+    return own * obj.Placement.inverse()
+
+
 def linked_edge(fp, name):
-    """Return the edge linked by a property, in the coordinates of fp's parent."""
+    """Return the edge linked by a property, in the coordinates of fp's container.
+
+    The link holds an object and the path from it to the edge, such as
+    (Part, "Body.Sketch.Edge1"), so that it is clear which occurrence is meant
+    if the sketch is also shown elsewhere through an App::Link.
+    """
     link = getattr(fp, name)
     if not link or link[0] is None:
         raise ValueError(f"{name} is not set")
     obj, subs = link
-    subs = [sub for sub in subs if sub]
-    shape = obj.Shape.getElement(subs[0]) if subs else obj.Shape
-    if len(subs) > 1 or len(shape.Edges) != 1:
+    if len(subs) > 1:
         raise ValueError(f"{name} must be a single closed edge")
-    to_global = obj.getGlobalPlacement() * obj.Placement.inverse()
-    from_global = fp.Placement * fp.getGlobalPlacement().inverse()
+    # In the coordinates of the container of obj
+    shape = obj.getSubObject(subs[0] if subs else "")
+    if shape is None or len(shape.Edges) != 1:
+        raise ValueError(f"{name} must be a single closed edge")
     edge = shape.Edges[0].copy()
-    edge.Placement = from_global * to_global * edge.Placement
+    if obj.getParentGeoFeatureGroup() != fp.getParentGeoFeatureGroup():
+        edge.Placement = container_placement(fp).inverse() * container_placement(obj) * edge.Placement
     return edge
 
 
@@ -398,20 +416,10 @@ class DevelopableSurface_FP:
                        "Largest distance found between the surface edges and the curves (mm)", 1 | 8)
         fp.addProperty("App::PropertyFloat", "Twist", "Result",
                        "Largest change found of the surface normal along a ruling (degrees)", 1 | 8)
-        self.addAngleAnomaly(fp)
-        fp.Proxy = self
-
-    def addAngleAnomaly(self, fp):
         fp.addProperty("App::PropertyFloat", "AngleAnomaly", "Result",
                        "Gaussian curvature integrated over the surface (degrees), "
                        "zero if exactly developable", 1 | 8)
-
-    def onDocumentRestored(self, fp):
-        # Objects saved by version 0.2.0 or earlier
-        if "AngleAnomaly" not in fp.PropertiesList:
-            self.addAngleAnomaly(fp)
-            if not fp.Shape.isNull():
-                fp.AngleAnomaly = degrees(angle_anomaly(fp.Shape.Face1.Surface))
+        fp.Proxy = self
 
     def execute(self, fp):
         tolerance, angle = fp.Tolerance.Value, fp.AngularTolerance.Value
@@ -476,8 +484,9 @@ def makeUnrolledSurface(doc, source):
 
 
 def makeDevelopableSurface(doc, curve1, curve2):
-    """Create the object. Each curve is (object, subname), where subname is ""
-    if the object has only one edge."""
+    """Create the object. Each curve is (object, subname), where subname is the
+    path from the object to the edge, such as "Body.Sketch.Edge1". It may be ""
+    if the object has only one edge, or end in "." to mean a whole object."""
     fp = doc.addObject("Part::FeaturePython", "DevelopableSurface")
     DevelopableSurface_FP(fp)
     fp.Curve1 = (curve1[0], [curve1[1]])
@@ -487,17 +496,23 @@ def makeDevelopableSurface(doc, curve1, curve2):
     return fp
 
 
+def short_path(sub):
+    """Remove the mapped element name (";g1;SKT") from a selected subname."""
+    return ".".join(part for part in sub.split(".") if not part.startswith(";"))
+
+
 def main():
     import FreeCADGui as Gui
-    from PySide import QtWidgets
+    from PySide import QtWidgets  # type: ignore[import-not-found]  # FreeCAD's own shim
 
-    selection = Gui.Selection.getSelectionEx()
-    unroll = len(selection) == 1 and is_developable(selection[0].Object)
+    # 0: do not resolve, which keeps the path from the top-level object
     curves = [
-        (sel.Object, sub)
-        for sel in selection
+        (sel.Object, short_path(sub))
+        for sel in Gui.Selection.getSelectionEx("", 0)
         for sub in (sel.SubElementNames or ("",))
     ]
+    targets = [obj.getSubObject(sub, retType=1) for obj, sub in curves]
+    unroll = bool(targets) and targets[0] == targets[-1] and is_developable(targets[0])
     if not unroll and len(curves) != 2:
         QtWidgets.QMessageBox.information(
             Gui.getMainWindow(), TITLE,
@@ -506,10 +521,11 @@ def main():
         )
         return
     doc = App.ActiveDocument
+    assert doc is not None  # the selection is in it
     doc.openTransaction(TITLE)
     try:
         if unroll:
-            makeUnrolledSurface(doc, selection[0].Object)
+            makeUnrolledSurface(doc, targets[0])
         else:
             makeDevelopableSurface(doc, *curves)
         doc.recompute()

@@ -39,8 +39,9 @@ pattern with its Placement.
 - The edges of the surface approximate the curves within Tolerance.
 - Each curve must lie entirely on one side of the other's plane.
 - Curves with sharp corners are not supported.
-- If a curve is inside an `App::Part` or Body and only that container is moved,
-  the surface is not marked for recompute: use *Mark to recompute*.
+- A curve inside an `App::Part` or Body is linked by its path from the outermost
+  container, which makes the surface depend on that container. The surface itself
+  can therefore not be put in the same container without relinking its curves.
 
 ## Tests
 

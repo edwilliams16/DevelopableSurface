@@ -16,7 +16,7 @@ sys.path.insert(0, os.getcwd())
 import DevelopableSurface_FP as D
 
 V = App.Vector
-failures = []
+failures: list[str] = []
 
 
 def check(name, ok, info=""):
@@ -87,9 +87,10 @@ def true_area(surf):
 
 def outline_area(flat):
     """Area inside the outline of a flat pattern, from a fine polygon."""
-    points = []
+    points: list = []
     for e in flat.OuterWire.OrderedEdges:
-        us = np.linspace(*e.ParameterRange, 20001)
+        first, last = e.ParameterRange
+        us = np.linspace(first, last, 20001)
         pts = [tuple(e.valueAt(u))[:2] for u in us]
         if points and np.hypot(*np.subtract(points[-1], pts[0])) > np.hypot(*np.subtract(points[-1], pts[-1])):
             pts.reverse()
@@ -196,9 +197,9 @@ slant = (10**2 + 30**2) ** 0.5
 a, b = [e for e in flat.Shape.Edges if e.Curve.TypeId == "Part::GeomLine"]
 angle = a.tangentAt(a.FirstParameter).getAngle(b.tangentAt(b.FirstParameter))
 angle = min(angle, pi - angle)
-want = 2 * pi * 10 / slant  # sector angle of the cone
-want = min(want % pi, pi - want % pi)
-check("cone sector angle", abs(angle - want) < 1e-4, f"{angle:.6f} {want:.6f}")
+sector = 2 * pi * 10 / slant  # sector angle of the cone
+sector = min(sector % pi, pi - sector % pi)
+check("cone sector angle", abs(angle - sector) < 1e-4, f"{angle:.6f} {sector:.6f}")
 flat.Placement.Base.x = 100
 doc.recompute()
 fp.touch()
@@ -208,18 +209,18 @@ check("pattern keeps its placement", flat.Placement.Base.x == 100 and flat.Shape
 # Known answer: a hyperboloid, from equal circles with one turned by alpha.
 # For a surface of revolution the integral of K is -2 pi times the change of dr/ds.
 for alpha in (0.01, 0.5, 1.5):
-    R, h, n = 20.0, 15.0, 200
+    R, half, n = 20.0, 15.0, 200
     params = [k / n for k in range(n + 1)]
     rings = [
         D.interpolate(np.array([[R * cos(2 * pi * u + a), R * sin(2 * pi * u + a), z] for u in params[:-1]]), params)
-        for a, z in ((0, -h), (alpha, h))
+        for a, z in ((0, -half), (alpha, half))
     ]
     surf = Part.BSplineSurface()
     surf.buildFromPolesMultsKnots(
         [list(p) for p in zip(*(c.getPoles() for c in rings))],
         rings[0].getMultiplicities(), [2, 2], rings[0].getKnots(), [0.0, 1.0], True, False, 3, 1,
     )
-    slope = R * sin(alpha / 2) ** 2 / h
+    slope = R * sin(alpha / 2) ** 2 / half
     exact = -4 * pi * slope / (1 + slope**2) ** 0.5
     got = D.angle_anomaly(surf)
     check(f"anomaly of hyperboloid {alpha}", abs(got / exact - 1) < 1e-5, f"{got:.8f} {exact:.8f}")
@@ -254,9 +255,43 @@ for z, pts in ((0, ellipse(30, 20)), (10, ellipse(10, 25))):
 part = doc2.addObject("App::Part", "Part")
 part.addObject(sketches[1])
 part.Placement.Base.z = 30
-fp = D.makeDevelopableSurface(doc2, (sketches[0], "Edge1"), (sketches[1], "Edge1"))
+fp = D.makeDevelopableSurface(doc2, (sketches[0], "Edge1"), (part, f"{sketches[1].Name}.Edge1"))
 doc2.recompute()
 check("sketch in moved Part", abs(fp.Shape.BoundBox.ZMax - 40) < 1e-3, str(fp.Shape.BoundBox))
+
+part.Placement.Base.z = 35
+doc2.recompute()
+check("follows a moved Part", abs(fp.Shape.BoundBox.ZMax - 45) < 1e-3, str(fp.Shape.BoundBox))
+part.Placement.Base.z = 30
+
+# The same sketch through a link to the Part, as a whole object
+link = doc2.addObject("App::Link", "Link")
+link.LinkedObject = part
+link.Placement = place(7, 0, 50)
+fp2 = D.makeDevelopableSurface(doc2, (sketches[0], ""), (link, f"{sketches[1].Name}."))
+doc2.recompute()
+check("sketch through a Link", abs(fp2.Shape.BoundBox.ZMax - 60) < 1e-3, str(fp2.Shape.BoundBox))
+check("original beside the Link", abs(fp.Shape.BoundBox.ZMax - 40) < 1e-3, str(fp.Shape.BoundBox))
+
+# The surface in another, moved and turned Part: the same place globally
+holder = doc2.addObject("App::Part", "Holder")
+holder.Placement = place(5, -8, 12, V(1, 2, 0), 40)
+holder.addObject(fp2)
+fp2.touch()
+doc2.recompute()
+box2 = holder.getSubObject(f"{fp2.Name}.").BoundBox
+check("surface in a moved Part", fp2.isValid() and abs(box2.ZMax - 60) < 1e-2 and abs(box2.ZMin) < 1e-2, str(box2))
+
+# Surface and curves in one Part, linked relative to it
+both = doc2.addObject("App::Part", "Both")
+both.Placement = place(0, 0, 100, V(1, 0, 0), 90)
+rings = [doc2.addObject("Part::Feature", "Ring") for _ in range(2)]
+for ring, z in zip(rings, (0, 25)):
+    ring.Shape = Part.makeCircle(10, V(0, 0, z))
+fp3 = D.makeDevelopableSurface(doc2, (rings[0], "Edge1"), (rings[1], "Edge1"))
+both.addObjects([*rings, fp3])
+doc2.recompute()
+check("all in one Part", fp3.isValid() and abs(fp3.Shape.BoundBox.ZMax - 25) < 1e-3, str(fp3.Shape.BoundBox))
 
 # Parametric update, save and reopen
 sketches[1].Placement.Base.z = 30
