@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import time
-from math import cos, pi, sin
+from math import acos, cos, degrees, pi, sin
 
 import FreeCAD as App
 import numpy as np
@@ -226,21 +226,117 @@ for alpha in (0.01, 0.5, 1.5):
     check(f"anomaly of hyperboloid {alpha}", abs(got / exact - 1) < 1e-5, f"{got:.8f} {exact:.8f}")
 
 # Invalid input must give an error, not a surface
-dent = [V((20 + 8 * cos(3 * t)) * cos(t), (20 + 8 * cos(3 * t)) * sin(t), 0) for t in [2 * pi * k / 24 for k in range(24)]]
 bent = [V(p.x, p.y, 3 * sin(2 * k)) for k, p in enumerate(ellipse(20, 20))]
 good = spline(ellipse(10, 10), place(0, 0, 30))
 for name, e1, e2, text in [
-    ("non-convex", spline(dent), good, "not convex"),
     ("non-planar", spline(bent), good, "not planar"),
     ("open", Part.makeLine(V(), V(1, 0, 0)), good, "not closed"),
     ("crossing planes", base, spline(ellipse(10, 10), place(0, 0, 2, V(1, 0, 0), 45)), "crosses"),
     ("coplanar", base, spline(ellipse(5, 5)), "crosses"),
 ]:
     try:
-        D.developable_face(e1, e2, 1e-3, 1e-3, 256)
+        D.developable_shape(D.closed_wire(e1, "Curve1"), D.closed_wire(e2, "Curve2"), 1e-3, 1e-3, 256)
         check(name, False, "no error")
     except ValueError as error:
         check(name, text in str(error), str(error))
+
+# Corners and curves that are not convex: several faces, cones at the corners
+def polygon(points, placement=None):
+    w = Part.makePolygon(points + points[:1])
+    if placement:
+        w.Placement = placement
+    return w
+
+
+def rounded_rect(a, b, r, z=0):
+    """Lines and arcs, joined smoothly."""
+    corners = [(a - r, -b + r, -pi / 2), (a - r, b - r, 0), (-a + r, b - r, pi / 2), (-a + r, -b + r, pi)]
+    edges = []
+    for k, (x, y, start) in enumerate(corners):
+        p = [V(x + r * cos(start + f * pi / 2), y + r * sin(start + f * pi / 2), z) for f in (0, 0.5, 1)]
+        edges.append(Part.Arc(*p).toShape())
+        x2, y2, start2 = corners[(k + 1) % 4]
+        edges.append(Part.makeLine(p[2], V(x2 + r * cos(start2), y2 + r * sin(start2), z)))
+    return Part.Wire(Part.__sortEdges__(edges))
+
+
+def wobbly(r, amp, lobes, n=48):
+    return [V((r + amp * cos(lobes * t)) * cos(t), (r + amp * cos(lobes * t)) * sin(t), 0)
+            for t in [2 * pi * k / n for k in range(n)]]
+
+
+square = [V(-15, -15, 0), V(15, -15, 0), V(15, 15, 0), V(-15, 15, 0)]
+tilt = place(2, 3, 30, V(1, 0.4, 0), 25)
+kidney = [V(20 * cos(t), 12 * sin(t) + 5 * sin(2 * t), 0) for t in [2 * pi * k / 48 for k in range(48)]]
+star = [V((20 if k % 2 == 0 else 11) * cos(pi * k / 5), (20 if k % 2 == 0 else 11) * sin(pi * k / 5), 0) for k in range(10)]
+el = spline(ellipse(12, 7), tilt)
+# name: (curve 1, curve 2, convex, known crease in degrees or None for smooth)
+pieces_cases = {
+    "square to circle": (polygon(square), Part.makeCircle(10, V(0, 0, 30)), True, None),
+    "square frustum": (polygon(square), polygon([p * 0.5 + V(0, 0, 30) for p in square]), True,
+                       degrees(acos(7.5**2 / (30**2 + 7.5**2)))),
+    "triangle to tilted square": (polygon([V(0, 20, 0), V(-17, -10, 0), V(17, -10, 0)]),
+                                  polygon([V(-8, -8, 0), V(8, -8, 0), V(8, 8, 0), V(-8, 8, 0)], tilt), True, False),
+    "pentagon to tilted ellipse": (polygon([V(20 * cos(2 * pi * k / 5), 20 * sin(2 * pi * k / 5), 0) for k in range(5)]),
+                                   el, True, None),
+    "D to circle": (Part.Wire(Part.__sortEdges__([Part.Arc(V(0, -15, 0), V(15, 0, 0), V(0, 15, 0)).toShape(),
+                                                   Part.makeLine(V(0, 15, 0), V(0, -15, 0))])),
+                    Part.makeCircle(8, V(0, 0, 25)), True, None),
+    "rounded rectangle to circle": (rounded_rect(25, 15, 5), Part.makeCircle(10, V(0, 0, 30)), True, None),
+    "rounded rectangles": (rounded_rect(25, 15, 5), rounded_rect(12, 8, 3, 30), True, None),
+    "dents to circle": (spline(wobbly(20, 8, 3)), Part.makeCircle(10, V(0, 0, 30)), False, None),
+    "dents to dents": (spline(wobbly(20, 6, 3)), spline([p * 0.5 + V(0, 0, 30) for p in wobbly(20, 6, 3)]), False, None),
+    "kidney to ellipse": (spline(kidney), spline(ellipse(12, 7), place(0, 0, 25)), False, None),
+    "star to circle": (polygon(star), Part.makeCircle(6, V(0, 0, 30)), False, False),
+    "L to square": (polygon([V(-15, -15, 0), V(15, -15, 0), V(15, 0, 0), V(0, 0, 0), V(0, 15, 0), V(-15, 15, 0)]),
+                    polygon([V(-8, -8, 30), V(8, -8, 30), V(8, 8, 30), V(-8, 8, 30)]), False, False),
+}
+for name, (e1, e2, convex, crease) in pieces_cases.items():
+    t = time.time()
+    fp = feature(doc, e1, e2)
+    if not fp.isValid() or fp.Shape.isNull():
+        check(name, False, fp.getStatusString())
+        continue
+    shape = fp.Shape
+    gap = max(Part.Vertex(p).distToShape(shape)[0] for e in (e1, e2) for p in e.discretize(60))
+    info = (f"{shape.ShapeType} faces={fp.Pieces} n={fp.Samples} dev={fp.EdgeDeviation:.2g} twist={fp.Twist:.2g} "
+            f"crease={fp.Crease:.3g} anomaly={fp.AngleAnomaly:.2g} gap={gap:.2g} {time.time() - t:.1f}s")
+    ok = (shape.isValid() and fp.EdgeDeviation <= 0.001 and fp.Twist <= 0.05 and abs(fp.AngleAnomaly) < 1e-4
+          and gap < 0.002 and len(shape.Faces) == fp.Pieces)
+    if fp.Pieces > 1:
+        ok = ok and shape.ShapeType == "Shell" and len(shape.Shells) == 1
+    if crease is None:
+        ok = ok and fp.Crease < 0.05  # pieces join smoothly
+    elif crease is not False:
+        ok = ok and abs(fp.Crease - crease) < 1e-6
+    if convex:
+        # On the convex hull: the tangent planes have both curves on one side
+        pts = e1.discretize(60) + e2.discretize(60)
+        worst = 0
+        for f in shape.Faces:
+            u0, u1, v0, v1 = f.ParameterRange
+            for i in range(12):
+                u = u0 + (u1 - u0) * (i + 0.5) / 12
+                n, p = f.normalAt(u, 0.5), f.valueAt(u, 0.5)
+                h = [(q - p).dot(n) for q in pts]
+                worst = max(worst, min(max(h), -min(h)))
+        ok = ok and worst < 0.02
+        info += f" hull={worst:.2g}"
+    check(name, ok, info)
+    for seam in (0.0, 0.37):
+        flat = D.makeUnrolledSurface(doc, fp)
+        flat.Seam = seam
+        doc.recompute()
+        f = flat.Shape
+        area = sum(true_area(s) for s in D.surfaces_of(shape))
+        err = abs(outline_area(f) / area - 1) if f.isValid() else 1
+        check(f"{name} unrolled at {seam}", flat.isValid() and f.isValid() and err < 1e-5
+              and f.BoundBox.ZLength < 1e-6, f"area={err:.1g} edges={len(f.Edges)}")
+
+fp = feature(doc, pieces_cases["square to circle"][0], pieces_cases["square to circle"][1])
+fp.MakeShell = False
+doc.recompute()
+check("compound when asked", fp.Shape.ShapeType == "Compound" and len(fp.Shape.Faces) == 8, fp.Shape.ShapeType)
 
 # Sketches, one inside a moved App::Part
 doc2 = App.newDocument("S")
@@ -292,6 +388,21 @@ fp3 = D.makeDevelopableSurface(doc2, (rings[0], "Edge1"), (rings[1], "Edge1"))
 both.addObjects([*rings, fp3])
 doc2.recompute()
 check("all in one Part", fp3.isValid() and abs(fp3.Shape.BoundBox.ZMax - 25) < 1e-3, str(fp3.Shape.BoundBox))
+
+# A sketch of lines, and the face of a solid
+sk = doc2.addObject("Sketcher::SketchObject", "Hexagon")
+hexagon = [V(20 * cos(pi * k / 3), 20 * sin(pi * k / 3), 0) for k in range(6)]
+for a, b in zip(hexagon, hexagon[1:] + hexagon[:1]):
+    sk.addGeometry(Part.LineSegment(a, b))
+cyl = doc2.addObject("Part::Cylinder", "Cylinder")
+cyl.Radius, cyl.Height = 8, 5
+cyl.Placement.Base.z = 30
+doc2.recompute()
+top = next(f"Face{k + 1}" for k, f in enumerate(cyl.Shape.Faces) if abs(f.CenterOfMass.z - 35) < 1e-6)
+fp4 = D.makeDevelopableSurface(doc2, (sk, ""), (cyl, top))
+doc2.recompute()
+check("hexagon sketch to face of a cylinder", fp4.isValid() and fp4.Pieces == 12 and fp4.Crease < 0.05
+      and abs(fp4.Shape.BoundBox.ZMax - 35) < 1e-6, f"{fp4.Pieces} {fp4.Crease:.3g} {fp4.Shape.BoundBox}")
 
 # Parametric update, save and reopen
 sketches[1].Placement.Base.z = 30
