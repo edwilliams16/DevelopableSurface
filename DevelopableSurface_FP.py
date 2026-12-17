@@ -40,8 +40,8 @@ For two convex curves this is the side of their convex hull.
 __Name__ = "DevelopableSurface_FP"
 __Comment__ = "Parametric developable surface between two closed planar curves."
 __Author__ = "Ed Williams"
-__Version__ = "0.5.0"
-__Date__ = "2026-12-15"
+__Version__ = "0.5.1"
+__Date__ = "2026-12-16"
 __License__ = "LGPL-2.1-or-later"
 __Requires__ = "FreeCAD >= 1.1"
 __Help__ = "Select two closed curves, or a surface to unroll, then run the macro."
@@ -1143,39 +1143,57 @@ def outline_edge(points):
     return interpolate(through, at, periodic=False).toShape()
 
 
-def unrolled_face(surfaces, seam):
-    """Return the flat pattern of developable surfaces as a planar face."""
+def unrolled_shell(surfaces, seam):
+    """Return the flat pattern of developable surfaces as a shell of planar
+    faces, one for each piece of the surface between the seam and the joins of
+    the pieces. A piece that the seam cuts gives a face at each end."""
     pieces = unroll_pieces(surfaces, seam)
-    edges = []
-    corners = []
+    chunks = [ends.copy() for _, ends, _ in pieces]
+    size = max(s.vIso(float(v)).length() for _, _, s in pieces for v in (0, 1))
+    still = [[s.vIso(float(side)).length() < 1e-9 * size for side in (0, 1)] for _, _, s in pieces]
+    # Neighbouring pieces fit their common ruling separately: make it one
+    for one, other in zip(chunks, chunks[1:]):
+        one[-1] = other[0] = (one[-1] + other[0]) / 2
     for side in (0, 1):
-        chunks = [ends[:, side].copy() for _, ends, _ in pieces]
-        size = max(s.vIso(float(v)).length() for _, _, s in pieces for v in (0, 1))
-        still = [s.vIso(float(side)).length() < 1e-9 * size for _, _, s in pieces]
         # At an apex, where the edge stands still, the integration leaves a
         # small spread: make it one point, which its neighbours end at
         k = 0
         while k < len(chunks):
-            if not still[k]:
+            if not still[k][side]:
                 k += 1
                 continue
             end = k
-            while end < len(chunks) and still[end]:
+            while end < len(chunks) and still[end][side]:
                 end += 1
-            point = np.vstack(chunks[k:end]).mean(axis=0)
+            point = np.vstack([c[:, side] for c in chunks[k:end]]).mean(axis=0)
             for c in chunks[k:end]:
-                c[:] = point
+                c[:, side] = point
             if k > 0:
-                chunks[k - 1][-1] = point
+                chunks[k - 1][-1, side] = point
             if end < len(chunks):
-                chunks[end][0] = point
+                chunks[end][0, side] = point
             k = end
-        edges += [outline_edge(c) for c, s in zip(chunks, still) if not s]
-        corners.append((chunks[0][0], chunks[-1][-1]))
-    for k in (0, 1):
-        edges.append(Part.makeLine(App.Vector(*corners[0][k]), App.Vector(*corners[1][k])))
-    wire = Part.Wire(Part.__sortEdges__([e for e in edges if e is not None]))  # type: ignore[attr-defined]
-    return Part.Face(Part.Plane(App.Vector(), App.Vector(0, 0, 1)), wire)
+
+    def ruling(pair):
+        return Part.makeLine(App.Vector(*pair[0]), App.Vector(*pair[1]))
+
+    # Each ruling between two faces is one edge of both
+    rulings = [ruling(c[0]) for c in chunks] + [ruling(chunks[-1][-1])]
+    plane = Part.Plane(App.Vector(), App.Vector(0, 0, 1))
+    faces = []
+    for k, c in enumerate(chunks):
+        edges = [rulings[k], rulings[k + 1]]
+        edges += [outline_edge(c[:, side]) for side in (0, 1) if not still[k][side]]
+        wire = Part.Wire(Part.__sortEdges__([e for e in edges if e is not None]))  # type: ignore[attr-defined]
+        faces.append(Part.Face(plane, wire))
+    if len(faces) == 1:
+        return Part.Shell(faces)
+    joined = Part.Compound(faces)
+    joined.sewShape(1e-7 * size)
+    if len(joined.Shells) == 1 and len(joined.Shells[0].Faces) == len(faces):
+        return joined.Shells[0]
+    App.Console.PrintWarning("Flat pattern: the faces could not be joined into one shell\n")
+    return Part.Compound(faces)
 
 
 # --- Document objects ----------------------------------------------------------
@@ -1305,7 +1323,7 @@ class UnrolledSurface_FP:
         if not is_developable(fp.Source) or fp.Source.Shape.isNull():
             raise ValueError("Source must be a valid DevelopableSurface")
         placement = fp.Placement
-        fp.Shape = unrolled_face(surfaces_of(fp.Source.Shape), fp.Seam)
+        fp.Shape = unrolled_shell(surfaces_of(fp.Source.Shape), fp.Seam)
         fp.Placement = placement
         if not fp.Shape.isValid():
             App.Console.PrintWarning(f"{fp.Label}: the flat pattern overlaps itself: try another Seam\n")

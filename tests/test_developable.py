@@ -86,7 +86,13 @@ def true_area(surf):
 
 
 def outline_area(flat):
-    """Area inside the outline of a flat pattern, from a fine polygon."""
+    """Area of a flat pattern: the sum of the areas inside the outlines of its
+    faces, from fine polygons."""
+    return sum(face_area(f) for f in flat.Faces)
+
+
+def face_area(flat):
+    """Area inside the outline of a planar face, from a fine polygon."""
     points: list = []
     for e in flat.OuterWire.OrderedEdges:
         first, last = e.ParameterRange
@@ -179,10 +185,11 @@ for name, (e1, e2) in cases.items():
             for k in range(len(u) - 1)
         )
         # The outline passes through the ends of all rulings
-        outline = f.OuterWire
+        outline = f.Faces[0].OuterWire
         off = max(Part.Vertex(*p).distToShape(outline)[0] for p in ends[::3].reshape(-1, 3))
         ok = (f.isValid() and area < 1e-5 and err < 2e-3 and diag < 2e-3 and off < 1e-3
-              and f.BoundBox.ZLength < 1e-6 and f.normalAt(0, 0).z > 0.99)
+              and f.ShapeType == "Shell" and len(f.Faces) == 1
+              and f.BoundBox.ZLength < 1e-6 and f.Faces[0].normalAt(0, 0).z > 0.99)
         check(f"{name} unrolled at {seam}", ok,
               f"area={area:.1g} lengths={err:.1g} diagonals={diag:.1g} off={off:.1g} valid={f.isValid()}")
 
@@ -330,8 +337,16 @@ for name, (e1, e2, convex, crease) in pieces_cases.items():
         f = flat.Shape
         area = sum(true_area(s) for s in D.surfaces_of(shape))
         err = abs(outline_area(f) / area - 1) if f.isValid() else 1
+        # One face for each piece, and one more if the seam cuts a piece in two
+        bounds = [b for s in D.surfaces_of(shape) for b in s.bounds()[:2]]
+        cut = fp.Pieces > 1 and min(abs((seam - b + 0.5) % 1 - 0.5) for b in bounds) > 1e-6
+        # The faces join at the rulings between them: the rest is the outline
+        free = [e for e in f.Edges if len(f.ancestorsOfType(e, Part.Face)) == 1]
+        joined = len(f.Edges) - len(free) == len(f.Faces) - 1
         check(f"{name} unrolled at {seam}", flat.isValid() and f.isValid() and err < 1e-5
-              and f.BoundBox.ZLength < 1e-6, f"area={err:.1g} edges={len(f.Edges)}")
+              and f.ShapeType == "Shell" and len(f.Faces) == fp.Pieces + cut and joined
+              and f.BoundBox.ZLength < 1e-6 and all(g.normalAt(0, 0).z > 0.99 for g in f.Faces),
+              f"area={err:.1g} faces={len(f.Faces)} pieces={fp.Pieces} joined={joined}")
 
 fp = feature(doc, pieces_cases["square to circle"][0], pieces_cases["square to circle"][1])
 fp.MakeShell = False

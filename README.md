@@ -59,6 +59,10 @@ of the cut around the surface from 0 to 1. The cut starts along the Y axis with
 curve 1 at the origin, and the outside of the surface faces up (+Z). Move the
 pattern with its Placement.
 
+The flat pattern is a shell of planar faces, one for each face of the surface,
+joined at the rulings between them. Where the seam cuts through a face of the
+surface, that face gives two faces of the pattern, one at each end.
+
 ## Limits
 
 - FreeCAD's `Shape.Area` can be off by a few tenths of a percent for flat
