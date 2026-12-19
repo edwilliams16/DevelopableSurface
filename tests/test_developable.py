@@ -343,10 +343,15 @@ for name, (e1, e2, convex, crease) in pieces_cases.items():
         # The faces join at the rulings between them: the rest is the outline
         free = [e for e in f.Edges if len(f.ancestorsOfType(e, Part.Face)) == 1]
         joined = len(f.Edges) - len(free) == len(f.Faces) - 1
+        # SourceFaces: the faces from each face of the surface add up to its area
+        mapped = len(flat.SourceFaces) == len(f.Faces) and max(
+            abs(sum(face_area(g) for g, k in zip(f.Faces, flat.SourceFaces) if k == n + 1)
+                - true_area(shape.Faces[n].Surface))
+            for n in range(len(shape.Faces))) < 1e-5 * area
         check(f"{name} unrolled at {seam}", flat.isValid() and f.isValid() and err < 1e-5
-              and f.ShapeType == "Shell" and len(f.Faces) == fp.Pieces + cut and joined
+              and f.ShapeType == "Shell" and len(f.Faces) == fp.Pieces + cut and joined and mapped
               and f.BoundBox.ZLength < 1e-6 and all(g.normalAt(0, 0).z > 0.99 for g in f.Faces),
-              f"area={err:.1g} faces={len(f.Faces)} pieces={fp.Pieces} joined={joined}")
+              f"area={err:.1g} faces={len(f.Faces)} pieces={fp.Pieces} joined={joined} mapped={mapped}")
 
 fp = feature(doc, pieces_cases["square to circle"][0], pieces_cases["square to circle"][1])
 fp.MakeShell = False

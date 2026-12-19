@@ -40,13 +40,14 @@ For two convex curves this is the side of their convex hull.
 __Name__ = "DevelopableSurface_FP"
 __Comment__ = "Parametric developable surface between two closed planar curves."
 __Author__ = "Ed Williams"
-__Version__ = "0.5.1"
-__Date__ = "2026-12-16"
+__Version__ = "0.5.2"
+__Date__ = "2026-12-19"
 __License__ = "LGPL-2.1-or-later"
 __Requires__ = "FreeCAD >= 1.1"
 __Help__ = "Select two closed curves, or a surface to unroll, then run the macro."
 
 from bisect import bisect_right
+from colorsys import hsv_to_rgb
 from math import ceil, degrees, pi
 from pathlib import Path as pyPath
 
@@ -1035,9 +1036,16 @@ def angle_anomaly(surface):
 # --- Flat pattern ----------------------------------------------------------------
 
 
+def face_order(shape):
+    """Return the indices of the faces of a developable shape, in order of u."""
+    faces = shape.Faces
+    return sorted(range(len(faces)), key=lambda k: faces[k].Surface.bounds()[0])
+
+
 def surfaces_of(shape):
     """Return the surfaces of the faces of a developable shape, in order."""
-    return sorted((f.Surface for f in shape.Faces), key=lambda s: s.bounds()[0])
+    faces = shape.Faces
+    return [faces[k].Surface for k in face_order(shape)]
 
 
 def unroll_pieces(surfaces, seam):
@@ -1146,7 +1154,8 @@ def outline_edge(points):
 def unrolled_shell(surfaces, seam):
     """Return the flat pattern of developable surfaces as a shell of planar
     faces, one for each piece of the surface between the seam and the joins of
-    the pieces. A piece that the seam cuts gives a face at each end."""
+    the pieces, and for each face the index of its surface. A piece that the
+    seam cuts gives a face at each end."""
     pieces = unroll_pieces(surfaces, seam)
     chunks = [ends.copy() for _, ends, _ in pieces]
     size = max(s.vIso(float(v)).length() for _, _, s in pieces for v in (0, 1))
@@ -1186,14 +1195,34 @@ def unrolled_shell(surfaces, seam):
         edges += [outline_edge(c[:, side]) for side in (0, 1) if not still[k][side]]
         wire = Part.Wire(Part.__sortEdges__([e for e in edges if e is not None]))  # type: ignore[attr-defined]
         faces.append(Part.Face(plane, wire))
+    origins = [next(i for i, s in enumerate(surfaces) if s is surface) for _, _, surface in pieces]
     if len(faces) == 1:
-        return Part.Shell(faces)
+        return Part.Shell(faces), origins
     joined = Part.Compound(faces)
     joined.sewShape(1e-7 * size)
     if len(joined.Shells) == 1 and len(joined.Shells[0].Faces) == len(faces):
-        return joined.Shells[0]
+        # Sewing may reorder the faces: find each by its centre
+        centres = [f.CenterOfMass for f in faces]
+        sewn = joined.Shells[0]
+        order = [min(range(len(faces)), key=lambda k: (centres[k] - f.CenterOfMass).Length) for f in sewn.Faces]
+        return sewn, [origins[k] for k in order]
     App.Console.PrintWarning("Flat pattern: the faces could not be joined into one shell\n")
-    return Part.Compound(faces)
+    return Part.Compound(faces), origins
+
+
+def face_colors(count):
+    """Return count colours that tell neighbouring faces apart: the hue moves
+    on by the golden ratio, so no two are alike."""
+    return [(*hsv_to_rgb((0.6 + k * 0.381966) % 1.0, 0.5, 0.95), 1.0) for k in range(count)]
+
+
+def show_face_colors(obj, colors):
+    """Colour the faces of obj in the GUI, or with no colours give it back
+    one colour."""
+    view = getattr(obj, "ViewObject", None)
+    if view is None:
+        return
+    view.DiffuseColor = colors or [view.ShapeColor]
 
 
 # --- Document objects ----------------------------------------------------------
@@ -1314,19 +1343,56 @@ class UnrolledSurface_FP:
 
     def __init__(self, fp):
         self.__module__ = pyPath(__file__).stem  # see DevelopableSurface_FP
-        fp.addProperty("App::PropertyLinkGlobal", "Source", "Unroll", "Developable surface to unroll")
-        fp.addProperty("App::PropertyFloatConstraint", "Seam", "Unroll",
-                       "Position of the cut around the surface, from 0 to 1").Seam = (0.0, 0.0, 1.0, 0.05)
+        self.add_properties(fp)
         fp.Proxy = self
+
+    @staticmethod
+    def add_properties(fp):
+        have = set(fp.PropertiesList)
+        if "Source" not in have:
+            fp.addProperty("App::PropertyLinkGlobal", "Source", "Unroll", "Developable surface to unroll")
+        if "Seam" not in have:
+            fp.addProperty("App::PropertyFloatConstraint", "Seam", "Unroll",
+                           "Position of the cut around the surface, from 0 to 1").Seam = (0.0, 0.0, 1.0, 0.05)
+        if "ColorFaces" not in have:
+            fp.addProperty("App::PropertyBool", "ColorFaces", "Unroll",
+                           "Give each face of the surface a colour, and the same colour to its faces in the pattern")
+        if "SourceFaces" not in have:
+            fp.addProperty("App::PropertyIntegerList", "SourceFaces", "Unroll",
+                           "For each face of the pattern, the number of its face in Source", 1 | 8)
+
+    def onDocumentRestored(self, fp):
+        self.add_properties(fp)
 
     def execute(self, fp):
         if not is_developable(fp.Source) or fp.Source.Shape.isNull():
             raise ValueError("Source must be a valid DevelopableSurface")
         placement = fp.Placement
-        fp.Shape = unrolled_shell(surfaces_of(fp.Source.Shape), fp.Seam)
+        order = face_order(fp.Source.Shape)
+        faces = fp.Source.Shape.Faces
+        fp.Shape, origins = unrolled_shell([faces[k].Surface for k in order], fp.Seam)
         fp.Placement = placement
+        fp.SourceFaces = [order[k] + 1 for k in origins]
+        if fp.ColorFaces:
+            self.show_colors(fp)
         if not fp.Shape.isValid():
             App.Console.PrintWarning(f"{fp.Label}: the flat pattern overlaps itself: try another Seam\n")
+
+    def onChanged(self, fp, prop):
+        if prop == "ColorFaces" and "Restore" not in fp.State and fp.Source is not None:
+            self.show_colors(fp)
+
+    @staticmethod
+    def show_colors(fp):
+        """Colour corresponding faces alike, or when ColorFaces is turned off
+        give both objects back one colour."""
+        if not fp.ColorFaces:
+            for obj in (fp, fp.Source):
+                show_face_colors(obj, None)
+            return
+        colors = face_colors(len(fp.Source.Shape.Faces))
+        show_face_colors(fp.Source, colors)
+        show_face_colors(fp, [colors[k - 1] for k in fp.SourceFaces])
 
     def dumps(self):
         return None

@@ -63,6 +63,12 @@ The flat pattern is a shell of planar faces, one for each face of the surface,
 joined at the rulings between them. Where the seam cuts through a face of the
 surface, that face gives two faces of the pattern, one at each end.
 
+Set ColorFaces to true to see which faces correspond: each face of the surface
+gets its own colour, and its faces in the pattern get the same one. Setting it
+back to false gives both objects back a single colour. The read-only property
+SourceFaces lists, for each face of the pattern, the number of its face in the
+surface (1 for Face1).
+
 ## Limits
 
 - FreeCAD's `Shape.Area` can be off by a few tenths of a percent for flat
