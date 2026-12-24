@@ -14,6 +14,9 @@ parallel.
 3. Run the macro.
 4. Optional: select the surface and run the macro again to add its flat pattern,
    an `UnrolledSurface` object on the xy-plane.
+5. Optional: draw a sketch on the flat pattern, select the pattern and the
+   sketch, and run the macro to map the sketch onto the surface, as a
+   `MappedSketch` object.
 
 ## The surface
 
@@ -69,7 +72,33 @@ back to false gives both objects back a single colour. The read-only property
 SourceFaces lists, for each face of the pattern, the number of its face in the
 surface (1 for Face1).
 
-## Limits
+## Mapping a sketch onto the surface
+
+A MappedSketch takes a shape lying on the plane of a flat pattern, such as a
+sketch drawn over it, and maps it onto the surface: each point goes to the
+same place on the same ruling. As the development keeps lengths and angles,
+the images of lines and faces keep their lengths and areas.
+
+Past the last ruling of the pattern the sketch goes on over the first, as if
+further copies of the pattern were laid on, each turned to start where the
+one before ends; the same before the first ruling. A shape across the cut
+therefore comes out whole on the surface. Parts of the sketch that lie off
+the pattern, beyond the edges along the curves, are left out with a warning.
+
+| Property | Meaning |
+|---|---|
+| Pattern | The flat pattern (UnrolledSurface) |
+| Sketch | Any object whose shape lies on the plane of the pattern, as placed |
+| MakeFaces | Make faces of closed wires, which then lie on the surface. A wire inside another makes a hole in it |
+| Outward, Inward | With MakeFaces: thicken the faces into solids, by these distances along the normal of the surface, on the +Z side of the pattern and on the other |
+| Tolerance | Allowed distance between the mapped edges and their true images |
+| EdgeDeviation | Largest such distance found (read-only) |
+
+Open wires and points are mapped as they are, and with MakeFaces off closed
+wires too. A face is not thickened if the offsets would cross themselves:
+where the surface bends more sharply than the thickness on the inside of the
+bend, as near the apex of a cone. It is then left as a face, with a warning.
+
 
 - FreeCAD's `Shape.Area` can be off by a few tenths of a percent for flat
   patterns of curves with straight stretches. The outline itself is accurate.

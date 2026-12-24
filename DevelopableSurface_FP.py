@@ -3,8 +3,10 @@
 
 Select two closed curves (edges, closed wires, sketches or faces) and run the
 macro. To unroll the result onto the xy-plane, select it and run the macro
-again. This file must be in the FreeCAD macro directory under its own name,
-because saved documents import the proxy class from it.
+again. To map a sketch drawn on that flat pattern back onto the surface,
+select the pattern and the sketch and run the macro. This file must be in the
+FreeCAD macro directory under its own name, because saved documents import
+the proxy class from it.
 
 Method
 ------
@@ -40,11 +42,12 @@ For two convex curves this is the side of their convex hull.
 __Name__ = "DevelopableSurface_FP"
 __Comment__ = "Parametric developable surface between two closed planar curves."
 __Author__ = "Ed Williams"
-__Version__ = "0.5.2"
-__Date__ = "2026-12-19"
+__Version__ = "0.6.0"
+__Date__ = "2026-12-23"
 __License__ = "LGPL-2.1-or-later"
 __Requires__ = "FreeCAD >= 1.1"
-__Help__ = "Select two closed curves, or a surface to unroll, then run the macro."
+__Help__ = ("Select two closed curves, a surface to unroll, or a flat pattern and a sketch on it, "
+            "then run the macro.")
 
 from bisect import bisect_right
 from colorsys import hsv_to_rgb
@@ -1151,15 +1154,33 @@ def outline_edge(points):
     return interpolate(through, at, periodic=False).toShape()
 
 
-def unrolled_shell(surfaces, seam):
-    """Return the flat pattern of developable surfaces as a shell of planar
-    faces, one for each piece of the surface between the seam and the joins of
-    the pieces, and for each face the index of its surface. A piece that the
-    seam cuts gives a face at each end."""
-    pieces = unroll_pieces(surfaces, seam)
-    chunks = [ends.copy() for _, ends, _ in pieces]
-    size = max(s.vIso(float(v)).length() for _, _, s in pieces for v in (0, 1))
-    still = [[s.vIso(float(side)).length() < 1e-9 * size for side in (0, 1)] for _, _, s in pieces]
+class Stretch:
+    """A piece of the development between two rulings, inside one face of the
+    surface: the parameters of its rulings, their two ends in the plane, the
+    surface and its index, which ends stand still, and its planar face."""
+
+    def __init__(self, params, ends, surface, index):
+        self.params, self.ends, self.surface, self.index = params, ends, surface, index
+        self.still = [False, False]
+        self.face = None
+        self.spline = None
+        # The surface parameter is u - shift: the seam may move a stretch a
+        # whole turn on
+        a, b = surface.bounds()[:2]
+        self.shift = 0.0 if surface.isUPeriodic() or (params[0] + params[-1]) / 2 <= b + MIN_INTERVAL else 1.0
+
+
+def develop(surfaces, seam):
+    """Return the stretches of the development of developable surfaces, in
+    order, with their planar faces, and the size of the surfaces."""
+    stretches = [
+        Stretch(params, ends.copy(), surface, next(i for i, s in enumerate(surfaces) if s is surface))
+        for params, ends, surface in unroll_pieces(surfaces, seam)
+    ]
+    size = max(s.surface.vIso(float(v)).length() for s in stretches for v in (0, 1))
+    for s in stretches:
+        s.still = [s.surface.vIso(float(side)).length() < 1e-9 * size for side in (0, 1)]
+    chunks = [s.ends for s in stretches]
     # Neighbouring pieces fit their common ruling separately: make it one
     for one, other in zip(chunks, chunks[1:]):
         one[-1] = other[0] = (one[-1] + other[0]) / 2
@@ -1168,11 +1189,11 @@ def unrolled_shell(surfaces, seam):
         # small spread: make it one point, which its neighbours end at
         k = 0
         while k < len(chunks):
-            if not still[k][side]:
+            if not stretches[k].still[side]:
                 k += 1
                 continue
             end = k
-            while end < len(chunks) and still[end][side]:
+            while end < len(chunks) and stretches[end].still[side]:
                 end += 1
             point = np.vstack([c[:, side] for c in chunks[k:end]]).mean(axis=0)
             for c in chunks[k:end]:
@@ -1189,13 +1210,22 @@ def unrolled_shell(surfaces, seam):
     # Each ruling between two faces is one edge of both
     rulings = [ruling(c[0]) for c in chunks] + [ruling(chunks[-1][-1])]
     plane = Part.Plane(App.Vector(), App.Vector(0, 0, 1))
-    faces = []
-    for k, c in enumerate(chunks):
+    for k, s in enumerate(stretches):
         edges = [rulings[k], rulings[k + 1]]
-        edges += [outline_edge(c[:, side]) for side in (0, 1) if not still[k][side]]
+        edges += [outline_edge(s.ends[:, side]) for side in (0, 1) if not s.still[side]]
         wire = Part.Wire(Part.__sortEdges__([e for e in edges if e is not None]))  # type: ignore[attr-defined]
-        faces.append(Part.Face(plane, wire))
-    origins = [next(i for i, s in enumerate(surfaces) if s is surface) for _, _, surface in pieces]
+        s.face = Part.Face(plane, wire)
+    return stretches, size
+
+
+def unrolled_shell(surfaces, seam):
+    """Return the flat pattern of developable surfaces as a shell of planar
+    faces, one for each piece of the surface between the seam and the joins of
+    the pieces, and for each face the index of its surface. A piece that the
+    seam cuts gives a face at each end."""
+    stretches, size = develop(surfaces, seam)
+    faces = [s.face for s in stretches]
+    origins = [s.index for s in stretches]
     if len(faces) == 1:
         return Part.Shell(faces), origins
     joined = Part.Compound(faces)
@@ -1223,6 +1253,475 @@ def show_face_colors(obj, colors):
     if view is None:
         return
     view.DiffuseColor = colors or [view.ShapeColor]
+
+
+# --- Mapping a sketch on the flat pattern back onto the surface ------------------
+
+MAP_SAMPLES = 1024  # most points along an edge to fit its image
+THICKEN_MARGIN = 0.01  # least share of the curvature radius left at the offsets
+COPIES = 64  # turns of the pattern searched each way
+OFFSET_TOLERANCE = 1e-7  # of the offsets that thicken mapped faces
+
+
+class Development:
+    """The flat pattern of developable surfaces, with the map from the plane
+    back onto the surfaces.
+
+    A point of the plane lies on one ruling of the pattern, at a share v of its
+    length from the end on curve 1. As the development keeps lengths, the point
+    on the surface is at the same share v of the same ruling. Beyond the last
+    ruling the pattern goes on periodically: turn, the rigid motion of the
+    plane that takes the first ruling to the last, maps copies of the pattern
+    onto the turns after it.
+    """
+
+    def __init__(self, surfaces, seam):
+        self.stretches, self.size = develop(surfaces, seam)
+        for s in self.stretches:
+            s.spline = make_interp_spline(s.params, s.ends[:, :, :2].reshape(len(s.params), 4), k=3)
+            if s.surface.isUPeriodic():
+                # Faces on a periodic surface beyond its period do not offset
+                # well: open it at the seam instead
+                s.surface = opened(s.surface, seam)
+        # The first and last rulings are one ruling of the surface, but where
+        # an apex is made one point their ends move a little: match them at
+        # their middles, as locate measures from there
+        (a0, b0), (a1, b1) = self.stretches[0].ends[0, :, :2], self.stretches[-1].ends[-1, :, :2]
+        angle = np.arctan2(*(b1 - a1)[::-1]) - np.arctan2(*(b0 - a0)[::-1])
+        rotation = App.Rotation(App.Vector(0, 0, 1), degrees(angle))
+        shift = App.Vector(*(a1 + b1) / 2, 0) - rotation.multVec(App.Vector(*(a0 + b0) / 2, 0))
+        self.turn = App.Placement(shift, rotation)
+        self.bounds = Part.Compound([s.face for s in self.stretches]).BoundBox
+
+    def locate(self, stretch, point):
+        """Return (u, v) of a point of the plane on stretch: the ruling through
+        it and the share of its length from the end on curve 1.
+
+        v is measured from the middle of the ruling, in its true length on the
+        surface: then a point on a ruling between two stretches, or on the
+        first and last ruling, gets the same v from both sides."""
+        p = np.array([point[0], point[1]])
+        a, b = stretch.ends[:, 0, :2], stretch.ends[:, 1, :2]
+        d, w = b - a, p - a
+        f = d[:, 0] * w[:, 1] - d[:, 1] * w[:, 0]
+
+        def cross(u):
+            ab = stretch.spline(u)
+            return (ab[2] - ab[0]) * (p[1] - ab[1]) - (ab[3] - ab[1]) * (p[0] - ab[0])
+
+        found = [stretch.params[k] for k in np.flatnonzero(np.abs(f) < 1e-12 * self.size**2)]
+        for k in np.flatnonzero(f[:-1] * f[1:] < 0):
+            found.append(brentq(cross, stretch.params[k], stretch.params[k + 1], xtol=1e-15))
+        if not found:
+            # Beyond both rulings that bound the stretch: take the nearer
+            found = [stretch.params[0] if abs(f[0]) < abs(f[-1]) else stretch.params[-1]]
+        best = None
+        for u in found:
+            v = self.share(stretch, u, p)
+            off = max(0.0, -v, v - 1.0)
+            if best is None or off < best[0]:
+                best = (off, float(u), v)
+        return best[1], min(max(best[2], 0.0), 1.0)
+
+    def share(self, stretch, u, point):
+        """Return v of a point of the plane on the ruling u of stretch."""
+        p = np.array([point[0], point[1]])
+        ab = stretch.spline(u)
+        d = ab[2:] - ab[:2]
+        length = (stretch.surface.value(u - stretch.shift, 1.0) - stretch.surface.value(u - stretch.shift, 0.0)).Length
+        return 0.5 + float((p - (ab[:2] + ab[2:]) / 2) @ d) / (np.linalg.norm(d) * length)
+
+    def on_ruling(self, stretch, edge):
+        """Return the ruling u of stretch that a planar edge lies along, or
+        None. Its image is a straight piece of the ruling on the surface, and
+        near an apex, where all rulings meet, u is ill defined at its points."""
+        if not isinstance(edge.Curve, Part.Line):
+            return None
+        a, b = (np.array([v.Point.x, v.Point.y]) for v in edge.Vertexes[:2]) if len(edge.Vertexes) > 1 else (None, None)
+        if a is None:
+            return None
+        u = self.locate(stretch, (a + b) / 2)[0]
+        ab = stretch.spline(u)
+        d = (ab[2:] - ab[:2]) / np.linalg.norm(ab[2:] - ab[:2])
+        off = [abs(d[0] * (q - ab[:2])[1] - d[1] * (q - ab[:2])[0]) for q in (a, b)]
+        return u if max(off) < 1e-9 * self.size else None
+
+    def surface_point(self, stretch, point):
+        u, v = self.locate(stretch, point)
+        return stretch.surface.value(u - stretch.shift, v)
+
+    def map_edge(self, stretch, edge, tolerance, surface=None):
+        """Return the image on the surface of a planar edge inside stretch:
+        an edge with its curve in the parameters of the surface (or of a copy
+        of it), and the largest deviation found from the true image."""
+        first, last = edge.ParameterRange
+        surface = surface or stretch.surface
+        u = self.on_ruling(stretch, edge)
+        if u is not None:
+            v0, v1 = (min(max(self.share(stretch, u, edge.valueAt(t)), 0.0), 1.0) for t in (first, last))
+            line = Part.Geom2d.Line2dSegment(App.Base.Vector2d(u - stretch.shift, v0), App.Base.Vector2d(u - stretch.shift, v1))
+            return line.toShape(surface, line.FirstParameter, line.LastParameter), 0.0
+        n = 2 if edge.Length < tolerance else 8
+        while True:
+            ts = np.linspace(first, last, n + 1)
+            uv = [App.Base.Vector2d(u - stretch.shift, v)
+                  for u, v in (self.locate(stretch, edge.valueAt(float(t))) for t in ts)]
+            if n == 2:
+                # Too short to bend: a straight piece in the parameters
+                curve = Part.Geom2d.Line2dSegment(uv[0], uv[-1])
+                return curve.toShape(surface, curve.FirstParameter, curve.LastParameter), 0.0
+            curve = Part.Geom2d.BSplineCurve2d()
+            curve.interpolate(Points=uv, Parameters=[float(t) for t in ts])
+            mids = (ts[:-1] + ts[1:]) / 2
+            error = max(
+                (surface.value(q.x, q.y) - self.surface_point(stretch, edge.valueAt(float(t)))).Length
+                for t in mids for q in [curve.value(float(t))]
+            )
+            if error < tolerance or n >= MAP_SAMPLES:
+                break
+            n *= 2
+        return curve.toShape(surface, first, last), error
+
+    def map_face(self, stretch, face, tolerance):
+        """Return the image on the surface of a planar face inside stretch,
+        on its own copy of the surface: faces that share one surface and meet
+        across its two ends look to offsets like a seam."""
+        surface = stretch.surface.copy()
+        error = 0.0
+        wires = []
+        for wire in [face.OuterWire] + [w for w in face.Wires if not w.isSame(face.OuterWire)]:
+            edges = []
+            for edge in wire.OrderedEdges:
+                mapped, err = self.map_edge(stretch, edge, tolerance, surface)
+                edges.append(mapped)
+                error = max(error, err)
+            wires.append(Part.Wire(edges))
+        mapped = Part.Face(surface, wires[0])
+        if len(wires) > 1:
+            mapped.cutHoles(wires[1:])
+        mapped.validate()
+        return mapped, error
+
+    def split(self, shape, tolerance):
+        """Cut a planar shape (edges or faces) by the faces of the pattern and
+        its copies. Return a list of (stretch, part moved onto the pattern,
+        the copy it lay on), and what lies on none."""
+        parts = []
+        # Booleans on the compounds that booleans return may fail: work on
+        # plain compounds of faces or edges
+        remaining = kept(shape, tolerance) or Part.Compound([])
+        steps = [0] + [k * sign for k in range(1, COPIES + 1) for sign in (1, -1)]
+        for k in steps:
+            if kept(remaining, tolerance) is None:
+                remaining = Part.Compound([])
+                break
+            back = power(self.turn, -k)
+            moved = remaining.transformed(back.toMatrix())
+            if not moved.BoundBox.intersect(self.bounds):
+                continue
+            for stretch in self.stretches:
+                if kept(moved, tolerance) is None:
+                    break
+                if not moved.BoundBox.intersect(stretch.face.BoundBox):
+                    continue
+                part = kept(boolean(moved.common, stretch.face), tolerance)
+                if part is not None:
+                    parts.append((stretch, part, k))
+                    moved = kept(boolean(moved.cut, stretch.face), tolerance) or Part.Compound([])
+            remaining = moved.transformed(back.inverse().toMatrix())
+        # Nothing may get lost on the way
+        measure = (lambda x: sum(f.Area for f in x.Faces)) if shape.Faces else (lambda x: sum(e.Length for e in x.Edges))
+        whole = measure(shape)
+        if abs(sum(measure(p) for _, p, _ in parts) + measure(remaining) - whole) > 1e-6 * (1 + whole):
+            raise ValueError("The sketch could not be cut along the faces of the pattern")
+        return parts, remaining
+
+    def place_point(self, point):
+        """Return the stretch and the point moved onto the pattern, or None."""
+        for k in [0] + [k * sign for k in range(1, COPIES + 1) for sign in (1, -1)]:
+            moved = power(self.turn, -k).multVec(point)
+            for stretch in self.stretches:
+                if stretch.face.isInside(moved, 1e-7 * self.size, True):
+                    return stretch, moved
+        return None
+
+    def outward(self, stretch, point):
+        """Return the normal of the surface at the image of a point of the
+        plane on stretch that faces the same way as +Z of the pattern."""
+        h = 1e-4 * self.size
+        p0, px, py = (self.surface_point(stretch, point + App.Vector(*d)) for d in ((0, 0, 0), (h, 0, 0), (0, h, 0)))
+        n = (px - p0).cross(py - p0)
+        u, v = self.locate(stretch, point)
+        normal = stretch.surface.normal(u - stretch.shift, v)
+        return normal if normal.dot(n) > 0 else -normal
+
+    def bending(self, stretch, point):
+        """Return the curvature of the surface across the ruling at the image
+        of a point, positive where it bends towards the outward normal."""
+        u, v = self.locate(stretch, point)
+        u -= stretch.shift
+        surface = stretch.surface
+        values = [surface.curvature(u, v, kind) for kind in ("Max", "Min")]
+        k = max(values, key=abs)
+        return k if surface.normal(u, v).dot(self.outward(stretch, point)) > 0 else -k
+
+
+def opened(surface, at):
+    """Return a periodic surface as one that is not, with parameters from at
+    to at + 1."""
+    surface = surface.copy()
+    knots = surface.getUKnots()
+    if min(abs(at - k) for k in knots + [knots[0] + 1]) > EXACT:
+        surface.insertUKnot(at, 1, 0.0)
+        knots = surface.getUKnots()
+    index = min(range(len(knots)), key=lambda k: abs((at - knots[k] + 0.5) % 1 - 0.5))
+    surface.setUOrigin(index + 1)
+    surface.setUNotPeriodic()
+    a, b = surface.bounds()[:2]
+    if abs(a - at) > EXACT or abs(b - at - 1) > EXACT:
+        raise ValueError(f"opening the surface at {at} gave {a}..{b}")
+    return surface
+
+
+def power(placement, k):
+    result = App.Placement()
+    step = placement if k >= 0 else placement.inverse()
+    for _ in range(abs(k)):
+        result = step * result
+    return result
+
+
+def boolean(operation, tool):
+    """Return the result of a boolean operation, empty where FreeCAD reports
+    a null shape for nothing left."""
+    try:
+        return operation(tool)
+    except ValueError as error:
+        if "Null shape" not in str(error):
+            raise
+        return Part.Compound([])
+
+
+def kept(shape, tolerance):
+    """Return the faces of shape, or with none its edges, that are not
+    narrower or shorter than a tenth of tolerance, or None if there are none.
+    Booleans leave such slivers where shapes touch."""
+    if shape.isNull() or not shape.Edges:
+        return None
+    if shape.Faces:
+        # 2 area / perimeter: the width of a narrow face
+        found = [f for f in shape.Faces if 2 * f.Area > f.Length * tolerance / 10]
+    else:
+        found = [e for e in shape.Edges if e.Length > tolerance / 10]
+    return Part.Compound(found) if found else None
+
+
+def wires_of(edges):
+    """Return the edges as wires of connected edges."""
+    return [Part.Wire(g) for g in Part.sortEdges(edges)] if edges else []  # type: ignore[attr-defined]
+
+
+def position(wire, point):
+    """Return the position along a wire of a point on it: the index of its
+    edge and the share of that edge before it."""
+    edges = wire.OrderedEdges
+    k = min(range(len(edges)), key=lambda i: edges[i].distToShape(Part.Vertex(point))[0])
+    edge = edges[k]
+    first, last = edge.ParameterRange
+    t = edge.Curve.parameter(point)
+    if edge.Curve.isPeriodic():
+        # Into the range of the edge, which may start past the curve's origin
+        period = edge.Curve.period()
+        t = first + (t - first) % period
+        if t - first > (first + period - last) / 2 + (last - first):
+            t -= period
+    share = (t - first) / (last - first)
+    if edge.Orientation == "Reversed":
+        share = 1 - share
+    return k, share
+
+
+def chain_ends(chain):
+    """Return the ends of the last edge of a chain of edges, where the next
+    joins."""
+    return [v.Point for v in chain[-1].Vertexes]
+
+
+def sketch_parts(shape, make_faces):
+    """Return the faces, the edges to map one by one, and the free points of a
+    planar shape. With make_faces, closed wires become faces: a wire inside
+    another makes a hole in it. An edge that closes on itself, such as a
+    circle, is cut in two halves, which offsets handle better."""
+    edges = []
+    for e in shape.Edges:
+        if e.Closed:
+            a, b = e.ParameterRange
+            edges += e.split((a + b) / 2).Edges
+        else:
+            edges.append(e)
+    groups = Part.sortEdges(edges) if edges else []  # type: ignore[attr-defined]
+    wires = [Part.Wire(g) for g in groups]
+    closed = [w for w in wires if w.isClosed()] if make_faces else []
+    faces = Part.makeFace(closed, "Part::FaceMakerBullseye").Faces if closed else []
+    edges = [e for w in wires if not any(w is c for c in closed) for e in w.Edges]
+    points = [v.Point for v in shape.Vertexes if not shape.ancestorsOfType(v, Part.Edge)]
+    return faces, edges, points
+
+
+class Mapped:
+    def __init__(self):
+        self.shapes, self.error, self.left = [], 0.0, 0.0
+        self.unthickened = 0
+
+
+def map_sketch(dev, shape, make_faces, tolerance, outward=0.0, inward=0.0):
+    """Map a shape on the plane of a pattern onto the surface. Return a Mapped
+    with the shapes, the largest deviation of the fitted edges, the size of
+    what lies off the pattern, and the number of faces not thickened."""
+    faces, edges, points = sketch_parts(shape, make_faces)
+    result = Mapped()
+    for face in faces:
+        parts, left = dev.split(face, tolerance)
+        result.left += sum(f.Area for f in left.Faces)
+        parts = [(stretch, part) for stretch, part, _ in parts]
+        mapped = []
+        for stretch, part in parts:
+            for f in part.Faces:
+                image, error = dev.map_face(stretch, f, tolerance)
+                mapped.append(image)
+                result.error = max(result.error, error)
+        if not mapped:
+            continue
+        shell = Part.Compound(mapped)
+        if len(mapped) > 1:
+            shell.sewShape(2 * tolerance)
+            if len(shell.Shells) == 1:
+                shell = shell.Shells[0]
+        else:
+            shell = Part.Shell(mapped)
+        if outward > 0 or inward > 0:
+            solid = thicken(dev, parts, shell, outward, inward, tolerance)
+            if solid is None:
+                result.unthickened += 1
+            else:
+                shell = solid
+        result.shapes.append(shell)
+    for wire in wires_of(edges):
+        parts, left = dev.split(Part.Compound(wire.Edges), tolerance)
+        result.left += sum(e.Length for e in left.Edges)
+        # Join the images in their order along the wire, which may cross
+        # itself on the surface if it is longer than a turn
+        pieces = []
+        for stretch, part, k in parts:
+            for e in part.Edges:
+                image, error = dev.map_edge(stretch, e, tolerance)
+                result.error = max(result.error, error)
+                middle = power(dev.turn, k).multVec(e.valueAt(sum(e.ParameterRange) / 2))
+                pieces.append((position(wire, middle), image))
+        pieces.sort(key=lambda x: x[0])
+        chains = []
+        for _, image in pieces:
+            ends = [v.Point for v in image.Vertexes]
+            if chains and min((p - q).Length for p in ends for q in chain_ends(chains[-1])) < 10 * tolerance:
+                chains[-1].append(image)
+            else:
+                chains.append([image])
+        for chain in chains:
+            try:
+                result.shapes.append(Part.Wire(chain))
+            except Part.OCCError:
+                result.shapes += chain
+    for point in points:
+        found = dev.place_point(point)
+        if found is None:
+            result.left += 1
+        else:
+            result.shapes.append(Part.Vertex(dev.surface_point(*found)))
+    return result
+
+
+def thicken(dev, parts, shell, outward, inward, tolerance):
+    """Return the solid between the offsets of a mapped shell by inward and
+    outward along the surface normal, or None if it would cross itself.
+
+    If the shell as a whole does not give a valid solid, as may happen where
+    its faces meet across the seam, each face is thickened on its own: the
+    result is then their union if that is valid, else a compound of them."""
+    # Where the surface bends by k, an offset by d along the normal it bends
+    # towards stretches lengths across the ruling by 1 - k d: it folds at 0
+    for stretch, part in parts:
+        points = part.tessellate(dev.size / 200)[0]
+        for p in points:
+            k = dev.bending(stretch, p)
+            if 1 - k * outward < THICKEN_MARGIN or 1 + k * inward < THICKEN_MARGIN:
+                return None
+    stretch, part = parts[0]
+    vertices, triangles = part.Faces[0].tessellate(dev.size / 200)
+    inside = sum((vertices[i] for i in triangles[0]), App.Vector()) / 3
+    out = dev.outward(stretch, inside)
+    at = dev.surface_point(stretch, inside)
+    face = min(shell.Faces, key=lambda f: f.distToShape(Part.Vertex(at))[0])
+    sign = 1 if face.normalAt(*face.Surface.parameter(at)).dot(out) > 0 else -1
+    solid = offset_solid(shell, sign * outward, -sign * inward, tolerance)
+    if solid is not None or len(shell.Faces) == 1:
+        return solid
+    # The faces keep the orientation they have in the shell, so sign holds
+    solids = [offset_solid(f, sign * outward, -sign * inward, tolerance) for f in shell.Faces]
+    if any(s is None for s in solids):
+        return None
+    try:
+        union = solids[0].fuse(solids[1:]).removeSplitter()
+        if len(union.Solids) == 1 and checked(union.Solids[0], tolerance):
+            return union.Solids[0]
+    except (Part.OCCError, ValueError):
+        pass
+    return Part.Compound(solids)
+
+
+def offset_solid(shape, outer, inner, tolerance):
+    """Return the solid between the offsets of a shell or face by outer and
+    inner (signed distances along its normal), or None if it is not valid."""
+    # A coarser offset tolerance leaves curves that the check finds off their faces
+    try:
+        if inner:
+            shape = shape.makeOffsetShape(inner, OFFSET_TOLERANCE, join=2)
+        solid = shape.makeOffsetShape(outer - inner, OFFSET_TOLERANCE, join=2, fill=True)
+    except Part.OCCError:
+        return None
+    if len(solid.Solids) != 1 or not solid.isValid():
+        return None
+    solid = solid.Solids[0]
+    return solid if checked(solid, tolerance) else None
+
+
+def checked(solid, tolerance):
+    """Return whether a solid passes the boolean check, after taking up in
+    its tolerance curves found off their faces by no more than tolerance."""
+    try:
+        solid.check(True)
+    except ValueError as error:
+        # The offsets approximate where faces meet, and the check may find the
+        # curves a little off their faces: take that up in the tolerance
+        if "SelfIntersect" in str(error) or "InvalidCurveOnSurface" not in str(error):
+            return False
+        gap = curve_gap(solid)
+        if gap > tolerance:
+            return False
+        solid.fixTolerance(2 * gap, Part.Edge)
+        try:
+            solid.check(True)
+        except ValueError:
+            return False
+    return True
+
+
+def curve_gap(shape):
+    """Return the largest distance found from the edges of shape to the
+    surfaces of their faces."""
+    return max(
+        f.Surface.projectPoint(p, "LowerDistance")
+        for f in shape.Faces for e in f.Edges for p in e.discretize(30)
+    )
 
 
 # --- Document objects ----------------------------------------------------------
@@ -1401,9 +1900,96 @@ class UnrolledSurface_FP:
         return None
 
 
+class MappedSketch_FP:
+    """A sketch on the plane of a flat pattern, mapped onto its surface."""
+
+    def __init__(self, fp):
+        self.__module__ = pyPath(__file__).stem  # see DevelopableSurface_FP
+        self.add_properties(fp)
+        fp.Proxy = self
+
+    @staticmethod
+    def add_properties(fp):
+        have = set(fp.PropertiesList)
+
+        def add(kind, name, group, doc, mode=0):
+            if name in have:
+                return False
+            fp.addProperty(kind, name, group, doc, mode)
+            return True
+
+        add("App::PropertyLinkGlobal", "Pattern", "Map", "Flat pattern (UnrolledSurface) that the sketch lies on")
+        add("App::PropertyLinkGlobal", "Sketch", "Map",
+            "Shape in the plane of the pattern: past the last ruling it goes on over the first")
+        add("App::PropertyBool", "MakeFaces", "Map", "Make faces of closed wires; a wire inside another makes a hole")
+        add("App::PropertyLength", "Outward", "Map",
+            "With MakeFaces: thickness added on the outside of the surface (the +Z side of the pattern)")
+        add("App::PropertyLength", "Inward", "Map", "With MakeFaces: thickness added on the inside of the surface")
+        if add("App::PropertyLength", "Tolerance", "Map", "Allowed distance between the mapped edges and their true images"):
+            fp.Tolerance = 0.001
+        add("App::PropertyFloat", "EdgeDeviation", "Result",
+            "Largest distance found between the mapped edges and their true images (mm)", 1 | 8)
+
+    def onDocumentRestored(self, fp):
+        self.add_properties(fp)
+
+    def execute(self, fp):
+        pattern, sketch = fp.Pattern, fp.Sketch
+        if not is_unrolled(pattern) or not is_developable(pattern.Source):
+            raise ValueError("Pattern must be a flat pattern (UnrolledSurface) of a DevelopableSurface")
+        if sketch is None or not hasattr(sketch, "Shape") or sketch.Shape.isNull():
+            raise ValueError("Sketch must be set to an object with a shape")
+        source = pattern.Source
+        order = face_order(source.Shape)
+        faces = source.Shape.Faces
+        dev = Development([faces[k].Surface for k in order], pattern.Seam)
+        # The sketch in the coordinates of the pattern, which lies on its xy-plane
+        to_pattern = (container_placement(pattern) * pattern.Placement).inverse() * container_placement(sketch)
+        shape = sketch.Shape.copy()
+        shape.Placement = to_pattern * shape.Placement
+        box = shape.BoundBox
+        if max(abs(box.ZMin), abs(box.ZMax)) > 1e-6 * (1 + box.DiagonalLength):
+            raise ValueError("Sketch must lie on the plane of the pattern")
+        thick = fp.MakeFaces and (fp.Outward.Value > 0 or fp.Inward.Value > 0)
+        result = map_sketch(dev, shape, fp.MakeFaces, fp.Tolerance.Value,
+                            fp.Outward.Value if thick else 0.0, fp.Inward.Value if thick else 0.0)
+        mapped = Part.Compound(result.shapes)
+        # From the coordinates of the surface into those of fp
+        mapped.Placement = container_placement(fp).inverse() * container_placement(source) * mapped.Placement
+        fp.Shape = mapped
+        fp.EdgeDeviation = result.error
+        if result.left > 1e-9:
+            App.Console.PrintWarning(f"{fp.Label}: parts of the sketch lie off the pattern and are left out\n")
+        if result.unthickened:
+            App.Console.PrintWarning(
+                f"{fp.Label}: {result.unthickened} face(s) not thickened, as the offset would cross itself\n")
+        if result.error > fp.Tolerance.Value:
+            App.Console.PrintWarning(f"{fp.Label}: tolerance not reached: edge deviation {result.error:.3g} mm\n")
+
+    def dumps(self):
+        return None
+
+    def loads(self, state):
+        return None
+
+
 def is_developable(obj):
     # Compare names: the class is a different object when run as a macro
     return type(getattr(obj, "Proxy", None)).__name__ == "DevelopableSurface_FP"
+
+
+def is_unrolled(obj):
+    return type(getattr(obj, "Proxy", None)).__name__ == "UnrolledSurface_FP"
+
+
+def makeMappedSketch(doc, pattern, sketch):
+    fp = doc.addObject("Part::FeaturePython", "MappedSketch")
+    MappedSketch_FP(fp)
+    fp.Pattern = pattern
+    fp.Sketch = sketch
+    if fp.ViewObject:
+        fp.ViewObject.Proxy = 0
+    return fp
 
 
 def makeUnrolledSurface(doc, source):
@@ -1446,11 +2032,15 @@ def main():
     ]
     targets = [obj.getSubObject(sub, retType=1) for obj, sub in curves]
     unroll = bool(targets) and targets[0] == targets[-1] and is_developable(targets[0])
-    if not unroll and len(curves) != 2:
+    objects = list(dict.fromkeys(targets))
+    patterns = [obj for obj in objects if is_unrolled(obj)]
+    mapping = len(objects) == 2 and len(patterns) == 1
+    if not unroll and not mapping and len(curves) != 2:
         QtWidgets.QMessageBox.information(
             Gui.getMainWindow(), TITLE,
             "Select two closed curves (edges, sketches or faces) to make a surface.\n"
-            "Select a developable surface to unroll it.",
+            "Select a developable surface to unroll it.\n"
+            "Select a flat pattern and a sketch on it to map the sketch onto the surface.",
         )
         return
     doc = App.ActiveDocument
@@ -1459,6 +2049,9 @@ def main():
     try:
         if unroll:
             makeUnrolledSurface(doc, targets[0])
+        elif mapping:
+            sketch = next(obj for obj in objects if obj is not patterns[0])
+            makeMappedSketch(doc, patterns[0], sketch)
         else:
             makeDevelopableSurface(doc, *curves)
         doc.recompute()

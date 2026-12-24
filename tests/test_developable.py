@@ -358,6 +358,117 @@ fp.MakeShell = False
 doc.recompute()
 check("compound when asked", fp.Shape.ShapeType == "Compound" and len(fp.Shape.Faces) == 8, fp.Shape.ShapeType)
 
+# Mapping a sketch on the pattern back onto the surface. The development keeps
+# lengths and areas, so the images of lines and discs keep theirs.
+square = polygon([V(-15, -15, 0), V(15, -15, 0), V(15, 15, 0), V(-15, 15, 0)])
+stadium = Part.Wire(Part.__sortEdges__([
+    Part.Arc(V(-15, -10, 20), V(-25, 0, 20), V(-15, 10, 20)).toShape(), Part.makeLine(V(-15, 10, 20), V(15, 10, 20)),
+    Part.Arc(V(15, 10, 20), V(25, 0, 20), V(15, -10, 20)).toShape(), Part.makeLine(V(15, -10, 20), V(-15, -10, 20))]))
+map_cases = {  # curves, whether curved, seam
+    "cone": (Part.makeCircle(20), Part.makeCircle(10, V(0, 0, 30)), True, 0.1),
+    "cylinder": (Part.makeCircle(10), Part.makeCircle(10, V(0, 0, 30)), True, 0.1),
+    "square to circle": (square, Part.makeCircle(10, V(0, 0, 30)), True, 0.1),
+    "square frustum": (square, polygon([V(-8, -8, 30), V(8, -8, 30), V(8, 8, 30), V(-8, 8, 30)]), False, 0.1),
+    # A fan at the seam, whose apex moves the ends of the first ruling a little
+    "circle to stadium": (Part.makeCircle(30), stadium, True, 0.0),
+}
+
+
+def part_feature(doc, name, shape):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    return obj
+
+
+for name, (e1, e2, curved, seam) in map_cases.items():
+    fp = feature(doc, e1, e2)
+    flat = D.makeUnrolledSurface(doc, fp)
+    flat.Seam = seam
+    doc.recompute()
+    dev = D.Development(D.surfaces_of(fp.Shape), flat.Seam)
+    a, b = (V(*p) for p in dev.stretches[-1].ends[-1])
+    mid = (a + b) / 2
+    along = (b - a).normalize()
+    across = V(-along.y, along.x, 0)
+    # A disc on the last ruling, which goes on over the first, a line across
+    # it and a point at its centre
+    line = Part.makeLine(mid - across * 12 - along * 3, mid + across * 12 + along * 3)
+    sketch = part_feature(doc, "Sketch", Part.Compound([Part.makeCircle(5, mid), line, Part.Vertex(mid)]))
+    m = D.makeMappedSketch(doc, flat, sketch)
+    m.MakeFaces = True
+    t = time.time()
+    doc.recompute()
+    s = m.Shape
+    face_area = sum(f.Area for f in s.Faces)
+    lines = [w for w in s.Wires if not s.ancestorsOfType(w.Edges[0], Part.Face)]
+    length = sum(w.Length for w in lines)
+    gap = max(Part.Vertex(p).distToShape(fp.Shape)[0] for e in s.Edges for p in e.discretize(20))
+    # The point lies at the middle of the ruling at the seam
+    at = next(f for f in fp.Shape.Faces if f.Surface.bounds()[0] - 1e-9 <= flat.Seam <= f.Surface.bounds()[1] + 1e-9)
+    want = at.Surface.value(flat.Seam, 0.5)
+    last = s.childShapes()[-1]
+    point = (last.Point - want).Length if last.ShapeType == "Vertex" else 1
+    ok = (m.isValid() and len(s.Shells) == 1 and len(s.Shells[0].Faces) > 1 and abs(face_area / (25 * pi) - 1) < 1e-4
+          and len(lines) == 1 and abs(length / line.Length - 1) < 1e-5 and gap < 1e-6 and point < 1e-6
+          and m.EdgeDeviation <= m.Tolerance.Value)
+    check(f"map onto {name}", ok, f"faces={len(s.Faces)} area={face_area / (25 * pi) - 1:.1g} "
+          f"length={length / line.Length - 1:.1g} gap={gap:.1g} point={point:.1g} dev={m.EdgeDeviation:.2g} {time.time() - t:.1f}s")
+
+    m.Outward = m.Inward = 1
+    t = time.time()
+    doc.recompute()
+    solids = m.Shape.Solids
+    # With equal offsets each way the volume is the area times the thickness
+    ok = m.isValid() and len(solids) == 1 and solids[0].isValid() and abs(solids[0].Volume / (50 * pi) - 1) < 1e-4
+    check(f"thicken on {name}", ok, f"solids={len(solids)} volume={solids[0].Volume / (50 * pi) - 1 if solids else 0:.1g} "
+          f"{time.time() - t:.1f}s")
+    if curved:
+        # Deeper than the radius of curvature, the inner offset folds
+        m.Inward = 30
+        doc.recompute()
+        check(f"too thick on {name}", m.isValid() and not m.Shape.Solids and len(m.Shape.Faces) == len(s.Faces))
+
+    if name == "cone":
+        # Moving the pattern and the sketch together changes nothing
+        m.Inward = 0
+        m.Outward = 0
+        doc.recompute()
+        box = m.Shape.BoundBox
+        flat.Placement = place(50, 20, 0, V(0, 0, 1), 30)
+        sketch.Placement = flat.Placement
+        doc.recompute()
+        moved = m.Shape.BoundBox
+        check("map follows the pattern", m.isValid() and (moved.getPoint(0) - box.getPoint(0)).Length < 1e-6
+              and (moved.getPoint(6) - box.getPoint(6)).Length < 1e-6, str(moved))
+        sketch.Placement.Base.z = 1
+        doc.recompute()
+        check("sketch off the plane", not m.isValid(), m.getStatusString())
+        sketch.Placement.Base.z = 0
+        # Open wires stay wires without MakeFaces, closed ones too
+        m.MakeFaces = False
+        doc.recompute()
+        length = sum(w.Length for w in m.Shape.Wires)
+        want = 10 * pi + line.Length
+        check("map without faces", m.isValid() and not m.Shape.Faces and len(m.Shape.Wires) == 2
+              and len(m.Shape.Vertexes) > 0 and abs(length / want - 1) < 1e-6, f"{length:.6f} {want:.6f}")
+
+    if name == "cylinder":
+        # A line longer than a turn, and one along the seam: each comes out as
+        # one wire of the same length, the second straight
+        start = V(*dev.stretches[0].ends[0][0])
+        ruling = V(*dev.stretches[0].ends[0][1]) - start
+        turn = 2 * pi * 10
+        helix = Part.makeLine(mid - across * 5 - along * 5, mid + across * (1.3 * turn) + along * 5)
+        seam_line = Part.makeLine(start + ruling * 0.1, start + ruling * 0.9)
+        sketch.Shape = Part.Compound([helix, seam_line])
+        m.MakeFaces = False
+        doc.recompute()
+        wires = sorted(m.Shape.Wires, key=lambda w: w.Length)
+        ok = (m.isValid() and len(wires) == 2 and abs(wires[1].Length / helix.Length - 1) < 1e-6
+              and abs(wires[0].Length / seam_line.Length - 1) < 1e-9 and m.EdgeDeviation <= m.Tolerance.Value)
+        check("long line and seam line", ok, f"{[round(w.Length, 6) for w in wires]} {helix.Length:.6f} "
+              f"{seam_line.Length:.6f} dev={m.EdgeDeviation:.2g}")
+
 # Sketches, one inside a moved App::Part
 doc2 = App.newDocument("S")
 sketches = []
@@ -431,6 +542,10 @@ check("follows its curves", abs(fp.Shape.BoundBox.ZMax - 60) < 1e-3)
 flat = D.makeUnrolledSurface(doc2, fp)
 doc2.recompute()
 area = flat.Shape.Area
+middle = D.Development(D.surfaces_of(fp.Shape), 0.0).stretches[0].ends[20].mean(axis=0)
+mapped = D.makeMappedSketch(doc2, flat, part_feature(doc2, "Disc", Part.Wire(Part.makeCircle(3, V(*middle)))))
+mapped.MakeFaces = True
+doc2.recompute()
 path = os.path.join(tempfile.mkdtemp(), "t.FCStd")
 doc2.saveAs(path)
 name, sketch_name = fp.Name, sketches[1].Name
@@ -443,5 +558,8 @@ check("save and reopen", fp.Proxy is not None and abs(fp.Shape.BoundBox.ZMax - 3
 flat = fp.Document.getObject("UnrolledSurface")
 check("pattern reopens and updates", flat.Shape.Area < area - 1
       and abs(flat.Shape.Area / true_area(fp.Shape.Face1.Surface) - 1) < 1e-3, f"{area:.1f} {flat.Shape.Area:.1f}")
+mapped = fp.Document.getObject("MappedSketch")
+check("mapped sketch reopens and updates", mapped.isValid() and abs(mapped.Shape.Area / (9 * pi) - 1) < 1e-4
+      and abs(mapped.Shape.BoundBox.ZMax) < 31, f"{mapped.Shape.Area:.4f} {mapped.Shape.BoundBox}")
 
 print("FAILED: " + ", ".join(failures) if failures else "ALL PASSED", flush=True)
