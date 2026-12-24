@@ -562,4 +562,35 @@ mapped = fp.Document.getObject("MappedSketch")
 check("mapped sketch reopens and updates", mapped.isValid() and abs(mapped.Shape.Area / (9 * pi) - 1) < 1e-4
       and abs(mapped.Shape.BoundBox.ZMax) < 31, f"{mapped.Shape.Area:.4f} {mapped.Shape.BoundBox}")
 
+# A saved document: sketches drawn over a pattern, among them a circle across
+# its cut and a wire longer than a turn of the surface
+doc3 = App.openDocument(os.path.join(os.getcwd(), "tests", "test_map_back.fcstd"))
+for obj in doc3.Objects:
+    obj.touch()
+doc3.recompute()
+check("map back document recomputes", all(obj.isValid() for obj in doc3.Objects),
+      ", ".join(f"{obj.Label}: {obj.getStatusString()}" for obj in doc3.Objects if not obj.isValid()))
+for m in (obj for obj in doc3.Objects if type(getattr(obj, "Proxy", None)).__name__ == "MappedSketch_FP"):
+    faces, edges, points = D.sketch_parts(m.Sketch.Shape, True)
+    wires = D.wires_of(edges)
+    shapes = m.Shape.childShapes()
+    solids = [x for x in shapes if x.ShapeType == "Solid"]
+    lines = [x for x in shapes if x.ShapeType == "Wire"]
+    # Every face thickened, every wire whole and as long as in the sketch
+    ok = (m.isValid() and len(solids) == len(faces) and all(x.isValid() for x in solids)
+          and len(lines) == len(wires) and m.EdgeDeviation <= m.Tolerance.Value
+          and all(abs(a.Length / b.Length - 1) < 1e-6
+                  for a, b in zip(sorted(lines, key=lambda x: x.Length), sorted(wires, key=lambda x: x.Length))))
+    check(f"{m.Label} thickened", ok, f"solids={len(solids)}/{len(faces)} wires={len(lines)}/{len(wires)} "
+          f"dev={m.EdgeDeviation:.2g}")
+    # Unthickened, the faces have the area they have in the sketch
+    outward, inward = m.Outward, m.Inward
+    m.Outward = m.Inward = 0
+    doc3.recompute()
+    area, want = sum(f.Area for f in m.Shape.Faces), sum(f.Area for f in faces)
+    check(f"{m.Label} faces", m.isValid() and len(m.Shape.Faces) >= len(faces) and abs(area / want - 1) < 1e-5,
+          f"{area:.4f} {want:.4f}")
+    m.Outward, m.Inward = outward, inward
+App.closeDocument(doc3.Name)
+
 print("FAILED: " + ", ".join(failures) if failures else "ALL PASSED", flush=True)
